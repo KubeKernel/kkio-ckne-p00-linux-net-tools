@@ -19,6 +19,15 @@ docker run --rm -it --cap-add NET_ADMIN --cap-add NET_RAW \
 
 All tasks below run inside that container unless stated otherwise.
 
+Start a controlled local HTTP endpoint for the Task 7 checks:
+
+```bash
+python3 -u -m http.server 8080 --bind 127.0.0.1 >/tmp/http-server.log 2>&1 &
+sleep 1
+ss -ltnp                       # python3 should be listening on 127.0.0.1:8080
+cat /tmp/http-server.log       # first line confirms it started
+```
+
 ---
 
 ## Task 1 – `ip link`: Interface Enumeration
@@ -34,7 +43,7 @@ cat /sys/class/net/eth0/mtu        # the same number, exported by the kernel as 
 **Understand:**
 - `state UP` vs `state DOWN` vs `UNKNOWN`
 - `mtu` value and why it matters for tunnels (WireGuard, VXLAN add overhead)
-- `link/ether` MAC address vs `link/none` for loopback
+- `link/ether` MAC address vs `link/loopback` with an all-zero address for loopback
 - Interface naming: `eth0`, `veth*`, `cilium_wg0`, `cilium_net`
 
 **Exercise:** What is the MTU of `eth0`? What happens if two ends of a tunnel have mismatched MTU?
@@ -54,6 +63,7 @@ ip -6 addr show
 **Understand:**
 - `inet` (IPv4) vs `inet6` (IPv6) prefixes
 - `/24`, `/32` CIDR prefix lengths and their meaning
+- `brd` is the broadcast address, the last address of the subnet
 - `scope global` vs `scope host` vs `scope link`
 - `dynamic` flag (DHCP-assigned)
 
@@ -91,6 +101,7 @@ ip route get 10.244.2.5
 ```bash
 ip route add 192.168.100.0/24 via 172.17.0.1
 ip route show | grep 192.168
+ip route get 192.168.100.7          # now matches the more specific /24 route
 ip route del 192.168.100.0/24
 ip route show                      # the table is back to the original routes
 ```
@@ -101,7 +112,7 @@ ip route show                      # the table is back to the original routes
 
 ```bash
 ping -c 4 8.8.8.8
-ping -c 4 -W 1 192.0.2.1     # RFC 5737 documentation IP — will time out
+ping -c 4 -W 1 198.51.100.1  # RFC 5737 documentation IP — will time out
 ping -c 20 8.8.8.8 | tail -3  # statistics: min/avg/max/mdev
 ping -s 1400 -c 4 8.8.8.8    # large packet — tests MTU
 ping -M do -s 1472 -c 1 8.8.8.8   # Dont Fragment: 1472 + 8 + 20 = 1500 = MTU of eth0, fits
@@ -126,11 +137,11 @@ tcpdump -i eth0 -nn -c 10
 # Capture ICMP only (ping from another terminal)
 tcpdump -i eth0 icmp -nn -c 4
 
-# Capture DNS
-tcpdump -i eth0 port 53 -nn -c 10
+# Capture DNS on all interfaces (Docker's embedded resolver listens on 127.0.0.11)
+tcpdump -p -i any port 53 -nn -c 10
 
 # Capture TCP SYN packets
-tcpdump -i eth0 'tcp[tcpflags] & tcp-syn != 0' -nn -c 10
+tcpdump -p -i any 'tcp[tcpflags] & tcp-syn != 0' -nn -c 10
 
 # Write to file and read back
 tcpdump -i eth0 -c 20 -w /tmp/capture.pcap
@@ -139,7 +150,8 @@ tcpdump -r /tmp/capture.pcap -nn
 
 **Understand:**
 - `-nn` suppresses name resolution (critical for speed)
-- `-i any` captures all interfaces
+- `-i any` captures all interfaces; the `any` pseudo-device cannot enable promiscuous mode, so `-p` avoids that request
+- Docker's embedded DNS resolver listens on loopback at `127.0.0.11`, so ordinary DNS lookups may never cross `eth0`
 - BPF filter syntax: `host`, `port`, `proto`, `net`
 - Output format: `timestamp src > dst: flags [...]`
 - TCP flags: `S` (SYN), `SA` (SYN-ACK), `A` (ACK), `F` (FIN), `R` (RST), `P` (PSH)
@@ -161,19 +173,33 @@ dig google.com A
 dig google.com AAAA
 dig -x 8.8.8.8                   # reverse lookup
 dig @8.8.8.8 google.com          # query specific server
-dig google.com +trace            # full resolution path
+dig @8.8.8.8 google.com +trace +time=3 +tries=1 | head -20   # follow delegation from root
 ```
 
 **Understand:**
 - `A` record (IPv4), `AAAA` (IPv6), `CNAME` (alias), `SRV` (service)
 - `ANSWER SECTION` vs `AUTHORITY SECTION`
 - TTL (time to live) values
-- `SERVFAIL` vs `NXDOMAIN` vs `NOERROR` response codes
+- `NOERROR` means the server answered successfully; `NXDOMAIN` means the name does not exist; `SERVFAIL` means the DNS server failed while processing the query
+- `+short` prints only answers; `+trace` follows delegation from the root servers down to the authoritative server (output can be long)
 - Why Kubernetes uses `ndots:5` (search domain resolution order)
 
 ---
 
 ## Task 7 – `curl`: HTTP Debugging
+
+Check the controlled local endpoint from Setup and compare status codes:
+
+```bash
+ss -ltnp
+curl -sv http://127.0.0.1:8080/ -o /dev/null
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8080/          # 200
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8080/nothing    # 404
+curl -s -o /dev/null -w "%{http_code}\n" -H "Host: myapp.local" http://127.0.0.1:8080/
+curl -s -o /dev/null -w "%{http_code}\n" --resolve myapp.local:8080:127.0.0.1 http://myapp.local:8080/
+```
+
+Generic reference commands against other hosts:
 
 ```bash
 curl -v http://example.com
@@ -181,26 +207,42 @@ curl -s -o /dev/null -w "%{http_code}\n" http://example.com
 curl -H "Host: myapp.local" http://10.0.0.1/
 curl -k https://self-signed.example.com          # skip TLS verify
 curl --resolve myapp.local:80:10.0.0.1 http://myapp.local/
+```
 
-# Timing breakdown (critical for performance debugging)
+Timing breakdown against the local endpoint and an HTTPS endpoint when reachable:
+
+```bash
 curl -s -o /dev/null -w "
   dns_lookup:   %{time_namelookup}s
   tcp_connect:  %{time_connect}s
   tls_handshake:%{time_appconnect}s
   ttfb:         %{time_starttransfer}s
   total:        %{time_total}s
-" http://example.com
+" http://127.0.0.1:8080/
+
+curl -s -m 10 -o /dev/null -w "
+  dns_lookup:   %{time_namelookup}s
+  tcp_connect:  %{time_connect}s
+  tls_handshake:%{time_appconnect}s
+  ttfb:         %{time_starttransfer}s
+  total:        %{time_total}s
+" https://ifconfig.me
 ```
 
-In the walkthrough the server is `python3 -u -m http.server 8080 --bind 127.0.0.1` with its output
-in `/tmp/http-server.log`. `ss -ltnp` shows it listening, and `tail /tmp/http-server.log` lists every
-request it served with the status code.
+`tail` reads the server log, the other side of the conversation: every request
+we sent, with its path and status code.
+
+```bash
+tail -n 12 /tmp/http-server.log
+```
 
 **Understand:**
 - `-v` verbose: shows request/response headers, TLS negotiation
+- `-s` silent: hides the progress meter
 - `-H` injects custom headers (used with Gateway API `Host:` matching)
 - `-k` / `--insecure` skips cert verification (lab use only)
 - `-w` write-out format for timing fields
+- `ss -ltnp` shows listening TCP sockets and the owning process
 - HTTP status codes: `200 OK`, `301/302 redirect`, `404`, `503 Service Unavailable`
 
 ---
@@ -208,27 +250,47 @@ request it served with the status code.
 ## Task 8 – `/proc` and `sysctl`: Kernel Introspection
 
 ```bash
-# Resource limits
+# Resource limits (inside the container)
 cat /proc/$$/limits | grep -E "Max locked|Max open"
 
-# Network kernel parameters (on host, not in container)
+# Network kernel parameters (shown from inside the container)
 sysctl net.ipv4.ip_forward
 sysctl net.ipv4.conf.all.rp_filter
-sysctl net.bridge.bridge-nf-call-iptables
+if [ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]; then
+  sysctl net.bridge.bridge-nf-call-iptables
+else
+  echo "br_netfilter is not loaded: bridge-nf-call-iptables is unavailable"
+fi
 
-# Kernel keys (required for kind/Cilium)
+# Kernel keys (run on the host, not inside the container)
 sysctl kernel.keys.maxkeys
 sysctl kernel.keys.root_maxkeys
 ```
 
 **Understand:**
 - `ip_forward=1` is required on every Kubernetes node to route pod traffic
-- `bridge-nf-call-iptables=1` routes bridge traffic through iptables (kube-proxy needs this)
+- `rp_filter=1` is strict reverse-path filtering; `2` is loose. It checks that a packet's source address is reachable back through a valid route
+- `bridge-nf-call-iptables=1` routes bridge traffic through iptables (kube-proxy needs this). The key exists only when the host `br_netfilter` module is loaded; a missing key is evidence the module is absent or unloaded
 - `RLIMIT_MEMLOCK` — Cilium needs `unlimited` to load BPF maps into the kernel
+- `kernel.keys.maxkeys` / `root_maxkeys` limit how many kernel keys users and root can hold; keyrings store keys and credentials for kernel subsystems and containers such as kind and Cilium. These values are queried on the host, so always record where each observation was made
+
+---
+
+## Cleanup
+
+From the host, stop the container. With `--rm`, stopping removes it; exiting the
+interactive shell also removes it.
+
+```bash
+docker stop netlab
+docker ps --filter name=netlab   # expected: header only, no container row
+```
 
 ---
 
 ## Summary: Tool → CKNE Lab Mapping
+
+`ipcalc` (Task 2) is a helper for subnet arithmetic; `ss` (Setup/Task 7) shows listening sockets and the owning process.
 
 | Tool | Used in Labs |
 |------|-------------|
